@@ -155,8 +155,10 @@ end
 -- One book's BookMetadata, in the shape a sync item carries it. calibre-web
 -- answers with a one-element list. Goes through sync_request: it is asked once
 -- per book that lacks metadata, which after a server-side reset is dozens.
--- An HTTP error means the server has no such book (calibre-web redirects to
--- the Kobo store for those); a transport error is worth trying again.
+-- The third value says what a failure means: "unavailable" when the server has
+-- no such book (calibre-web redirects to the Kobo store for those, or answers
+-- with an empty object), "skip" when it failed on this one for now, and nil
+-- when asking for others is pointless too (no connection, not let in).
 function KoboApi:get_metadata(book_uuid)
     local resp, err = self.sync_request({
         url = self.base_url .. "/v1/library/" .. book_uuid .. "/metadata",
@@ -167,12 +169,21 @@ function KoboApi:get_metadata(book_uuid)
         return nil, err or "network error"
     end
     if resp.code ~= 200 then
-        return nil, "HTTP " .. tostring(resp.code), true
+        local reason
+        if resp.code == 404 or resp.code == 410 or (resp.code >= 300 and resp.code < 400) then
+            reason = "unavailable"
+        elseif resp.code >= 500 then
+            reason = "skip"
+        end
+        return nil, "HTTP " .. tostring(resp.code), reason
     end
     local ok, decoded = pcall(self.json.decode, resp.body)
-    local bm = ok and type(decoded) == "table" and (decoded[1] or decoded)
+    if not ok or type(decoded) ~= "table" then
+        return nil, "invalid JSON in metadata response", "skip"
+    end
+    local bm = decoded[1] or decoded
     if type(bm) ~= "table" or not bm.Title then
-        return nil, "invalid metadata response", true
+        return nil, "no metadata in response", "unavailable"
     end
     return bm
 end

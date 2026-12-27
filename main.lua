@@ -101,7 +101,7 @@ function KoboSync:init()
     self.download_mode = self.settings:readSetting("download_mode") or "auto"
     self.upload_on_close = self.settings:nilOrTrue("upload_on_close")
     self.sync_collections = self.settings:nilOrTrue("sync_collections")
-    self.download_shelves = self.settings:nilOrTrue("download_shelves")
+    self.download_shelves = self.settings:isTrue("download_shelves")
     -- Minutes between unattended syncs; 0 is off.
     self.sync_interval = tonumber(self.settings:readSetting("sync_interval")) or 0
     self.sync_on_start = self.settings:isTrue("sync_on_start")
@@ -620,11 +620,7 @@ function KoboSync:doSync(opts)
     if cancelled then
         -- The token covers the pages that were consumed, so the next run picks
         -- up where this one stopped rather than starting over.
-        Trapper:clear()
-        UIManager:show(InfoMessage:new{
-            text = T(_("Kobo Sync stopped.\nNew: %1  Changed: %2\n\nThe next sync resumes from here."),
-                result.new, result.changed),
-        })
+        self:reportCancelled(result)
         return
     end
     if not token then
@@ -649,6 +645,14 @@ function KoboSync:doSync(opts)
 
     -- Counted as new: until now the device had nothing for them but a uuid.
     result.new = result.new + self:fillMissingMetadata(state, api)
+    if self.sync_cancelled then
+        -- The server will not repeat the removals it just sent, so the next
+        -- run has to ask about them.
+        state:queue_deletions(result.delete_candidates)
+        state:save()
+        self:reportCancelled(result)
+        return
+    end
     state:save()
 
     Trapper:info(_("Kobo Sync: syncing reading progress…"))
@@ -698,23 +702,31 @@ function KoboSync:doSync(opts)
     end)
 end
 
+function KoboSync:reportCancelled(result)
+    Trapper:clear()
+    UIManager:show(InfoMessage:new{
+        text = T(_("Kobo Sync stopped.\nNew: %1  Changed: %2\n\nThe next sync resumes from here."),
+            result.new, result.changed),
+    })
+end
+
 -- Asks for the metadata of every catalog entry the sync left without any,
--- one book at a time. Stops at the first failure that is not the server
--- saying it has no such book: with the network gone, every further request
--- would only wait out its own timeout. What is left is tried next sync.
+-- one book at a time. Stops at a failure that is not about the one book: with
+-- the network gone, every further request would only wait out its own timeout.
+-- What is left is tried next sync.
 function KoboSync:fillMissingMetadata(state, api)
     local filled = 0
     for _idx, uuid in ipairs(SyncEngine.books_missing_metadata(state)) do
         if self.sync_cancelled then break end
-        local bm, err, unavailable = api:get_metadata(uuid)
+        local bm, err, reason = api:get_metadata(uuid)
         if bm then
             SyncEngine.apply_metadata(state, uuid, bm)
             filled = filled + 1
-        elseif unavailable then
+        elseif reason == "unavailable" then
             state:upsert_book(uuid, { metadata_unavailable = true })
         else
             logger.warn("KoboSync: metadata request failed:", uuid, err)
-            break
+            if reason ~= "skip" then break end
         end
     end
     return filled

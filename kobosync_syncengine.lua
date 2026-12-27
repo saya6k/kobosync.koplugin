@@ -153,7 +153,10 @@ end
 -- Fills a catalog entry from metadata fetched on its own (see KoboApi
 -- get_metadata). Local fields such as the reading state are kept.
 function SyncEngine.apply_metadata(store, uuid, bm)
-    store:upsert_book(uuid, entry_fields(bm, {}))
+    local fields = entry_fields(bm, {})
+    -- Nothing to download, and asking again would not change that.
+    fields.metadata_unavailable = not bm.DownloadUrls or nil
+    store:upsert_book(uuid, fields)
 end
 
 local function process_entitlement(store, e, is_new, result)

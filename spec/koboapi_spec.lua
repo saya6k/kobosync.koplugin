@@ -397,17 +397,35 @@ describe("KoboApi.get_metadata", function()
 
     it("reports a book the server does not have as unavailable", function()
         local api = select(1, api_with({ { code = 307, headers = {}, body = "" } }))
-        local bm, err, unavailable = api:get_metadata("gone")
+        local bm, err, reason = api:get_metadata("gone")
         assert.is_nil(bm)
         assert.are.equal("HTTP 307", err)
-        assert.is_true(unavailable)
+        assert.are.equal("unavailable", reason)
+    end)
+
+    it("takes calibre-web's empty object for a book it does not have", function()
+        local api = select(1, api_with({ { code = 200, headers = {}, body = "{}" } }))
+        assert.are.equal("unavailable", (select(3, api:get_metadata("gone"))))
+    end)
+
+    it("does not write a book off over a server error or a refused login", function()
+        local api = select(1, api_with({
+            { code = 502, headers = {}, body = "" },
+            { code = 200, headers = {}, body = "<html>" },
+            { code = 401, headers = {}, body = "" },
+            { code = 429, headers = {}, body = "" },
+        }))
+        assert.are.equal("skip", (select(3, api:get_metadata("u1"))))
+        assert.are.equal("skip", (select(3, api:get_metadata("u1"))))
+        assert.is_nil((select(3, api:get_metadata("u1"))))
+        assert.is_nil((select(3, api:get_metadata("u1"))))
     end)
 
     it("leaves a transport failure retryable", function()
         local api = select(1, api_with({ function() return nil, "timeout" end }))
-        local bm, err, unavailable = api:get_metadata("u1")
+        local bm, err, reason = api:get_metadata("u1")
         assert.is_nil(bm)
         assert.are.equal("timeout", err)
-        assert.is_nil(unavailable)
+        assert.is_nil(reason)
     end)
 end)
