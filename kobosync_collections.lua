@@ -53,27 +53,12 @@ local function as_sorted_list(set)
     return list
 end
 
--- Takes the files this module added back out of a collection, and drops the
--- collection once it is empty -- but only one this module created, so a
--- collection the user made, or the default favorites, always stays.
-local function release(rc, prev, changed)
-    local coll = rc.coll[prev.name]
-    if not coll then return end
-    for _idx, file in ipairs(prev.files or {}) do
-        if coll[file] then
-            rc:removeItem(file, prev.name, true)
-            changed[prev.name] = true
-        end
-    end
-    if prev.created and next(coll) == nil then
-        rc:removeCollection(prev.name)
-        changed[prev.name] = true
-    end
-end
-
 -- Brings rc in line with `desired`, given what the previous run applied.
 -- Writes the collection file only when something changed, and returns the new
 -- applied state for the caller to store.
+--
+-- Shelves are merged by name first: two of them may share one, and then share
+-- a collection, so a book stays in it for as long as either shelf holds it.
 --
 -- A shelf with nothing downloaded gets no collection: on demand, most shelves
 -- would otherwise show up as empty collections. It appears with the first
@@ -81,60 +66,92 @@ end
 function Collections.apply(rc, desired, applied)
     applied = applied or {}
     local changed = {}
-    local next_applied = {}
-    for id, want in pairs(desired) do
-        local prev = applied[id]
-        local name = want.name
-        local created = prev and prev.created or false
-        if prev and prev.name ~= name then
-            -- Renamed on the server. Carry the collection over when it is ours
-            -- and the new name is free; otherwise leave the old one as the user
-            -- has it, minus what this module put there.
-            if prev.created and rc.coll[prev.name] and not rc.coll[name] then
-                rc:renameCollection(prev.name, name)
-                changed[prev.name] = true
-                changed[name] = true
-            else
-                release(rc, prev, changed)
-                created = false
-            end
-            prev = { name = name, files = prev.files, created = created }
-        end
-        if not rc.coll[name] and next(want.files) ~= nil then
-            rc:addCollection(name)
-            created = true
-            changed[name] = true
-        end
-        local coll = rc.coll[name]
-        if coll then
-            for file in pairs(want.files) do
-                if not coll[file] then
-                    rc:addItem(file, name)
-                    changed[name] = true
-                end
-            end
-            if prev then
-                local stale = {}
-                for _idx, file in ipairs(prev.files or {}) do
-                    if not want.files[file] then
-                        table.insert(stale, file)
-                    end
-                end
-                release(rc, { name = name, files = stale, created = created }, changed)
-                if not rc.coll[name] then
-                    created = false
-                end
-            end
-            next_applied[id] = { name = name, created = created, files = as_sorted_list(want.files) }
+    local wanted = {}
+    for _id, want in pairs(desired) do
+        wanted[want.name] = wanted[want.name] or {}
+        for file in pairs(want.files) do
+            wanted[want.name][file] = true
         end
     end
+    -- By collection name: the files this module put there, and whether it
+    -- created the collection. A collection the user has deleted since holds
+    -- neither any more.
+    local owned, created = {}, {}
+    for _id, prev in pairs(applied) do
+        if rc.coll[prev.name] then
+            owned[prev.name] = owned[prev.name] or {}
+            for _idx, file in ipairs(prev.files or {}) do
+                owned[prev.name][file] = true
+            end
+            created[prev.name] = created[prev.name] or prev.created
+        end
+    end
+    -- Renamed on the server: carry the collection over when it is ours, no
+    -- other shelf uses it and the new name is free. Otherwise the old one is
+    -- left as the user has it, minus what this module put there.
     for id, prev in pairs(applied) do
-        if not desired[id] then
-            release(rc, prev, changed)
+        local old, new = prev.name, desired[id] and desired[id].name
+        if new and new ~= old and created[old] and not wanted[old] and not rc.coll[new] then
+            rc:renameCollection(old, new)
+            owned[new], owned[old] = owned[old], nil
+            created[new], created[old] = true, nil
+            changed[old], changed[new] = true, true
+        end
+    end
+    for name, files in pairs(owned) do
+        local want = wanted[name] or {}
+        for _idx, file in ipairs(as_sorted_list(files)) do
+            if not want[file] then
+                if rc.coll[name][file] then
+                    rc:removeItem(file, name, true)
+                    changed[name] = true
+                end
+                files[file] = nil
+            end
+        end
+        -- Only one this module created, so a collection the user made, or the
+        -- default favorites, always stays.
+        if created[name] and next(rc.coll[name]) == nil and next(want) == nil then
+            rc:removeCollection(name)
+            created[name] = nil
+            changed[name] = true
+        end
+    end
+    for name, files in pairs(wanted) do
+        if not rc.coll[name] and next(files) ~= nil then
+            rc:addCollection(name)
+            created[name] = true
+            changed[name] = true
+        end
+        for file in pairs(files) do
+            if not rc.coll[name][file] then
+                rc:addItem(file, name)
+                owned[name] = owned[name] or {}
+                owned[name][file] = true
+                changed[name] = true
+            end
         end
     end
     if next(changed) ~= nil then
         rc:write(changed)
+    end
+    local next_applied = {}
+    for id, want in pairs(desired) do
+        if rc.coll[want.name] then
+            -- Not every file of the shelf: one the user had put there before
+            -- is theirs, and stays when it leaves the shelf.
+            local files = {}
+            for file in pairs(want.files) do
+                if owned[want.name] and owned[want.name][file] then
+                    files[file] = true
+                end
+            end
+            next_applied[id] = {
+                name = want.name,
+                created = created[want.name] or false,
+                files = as_sorted_list(files),
+            }
+        end
     end
     return next_applied
 end
